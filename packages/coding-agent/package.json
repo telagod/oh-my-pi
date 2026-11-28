@@ -501,6 +501,10 @@
 			"types": "./src/tools/*.ts",
 			"import": "./src/tools/*.ts"
 		},
+		"./ui/extensions/render-output": {
+			"types": "./src/ui/extensions/render-output.tsx",
+			"import": "./src/ui/extensions/render-output.tsx"
+		},
 		"./utils/*": {
 			"types": "./src/utils/*.ts",
 			"import": "./src/utils/*.ts"
