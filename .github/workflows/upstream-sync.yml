@@ -1,3 +1,4 @@
+# Daily automated upstream sync from can1357/oh-my-pi releases into runner.
 name: upstream sync
 
 on:
