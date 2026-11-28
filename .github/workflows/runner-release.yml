@@ -1,0 +1,214 @@
+name: runner release
+
+on:
+  push:
+    branches: [runner]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit SHA to build and release (default caller SHA)
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: runner-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      base_ver: ${{ steps.meta.outputs.base_ver }}
+      stamp: ${{ steps.meta.outputs.stamp }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          stamp="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M "$sha")"
+          base_ver="$(jq -r .version packages/utils/package.json)"
+          version="${base_ver}-int.${stamp}.g${sha:0:7}"
+          tag="v${version}"
+          {
+            echo "sha=$sha"
+            echo "base_ver=$base_ver"
+            echo "stamp=$stamp"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Target release: ${tag}" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: [version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Fetch prebuilt linux-x64 native addon
+        run: .github/scripts/fetch-npm-natives.sh linux-x64 "${{ needs.version.outputs.base_ver }}"
+      - name: Typecheck runner and coding-agent
+        run: |
+          bun --cwd=packages/ompweb-runner run check:types
+          bun --cwd=packages/coding-agent run check:types
+      - name: Run runner tests
+        run: |
+          tmp_agent="$(mktemp -d)"
+          PI_CODING_AGENT_DIR="$tmp_agent" bun test packages/ompweb-runner/test packages/coding-agent/test/main-session-host.test.ts
+
+  build:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: linux-x64, file: ompweb-omp-linux-x64 }
+          - { id: linux-arm64, file: ompweb-omp-linux-arm64 }
+          - { id: darwin-x64, file: ompweb-omp-darwin-x64 }
+          - { id: darwin-arm64, file: ompweb-omp-darwin-arm64 }
+          - { id: windows-x64, file: ompweb-omp-windows-x64.exe }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Fetch prebuilt native addon for ${{ matrix.id }}
+        run: .github/scripts/fetch-npm-natives.sh "${{ matrix.id }}" "${{ needs.version.outputs.base_ver }}"
+      - name: Stamp versions and compile runner binary
+        shell: bash
+        env:
+          ID: ${{ matrix.id }}
+          FILE: ${{ matrix.file }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          jq --arg v "$VERSION" '.version = $v' packages/utils/package.json > "$RUNNER_TEMP/utils.json"
+          mv "$RUNNER_TEMP/utils.json" packages/utils/package.json
+          jq --arg v "$VERSION" '.version = $v' packages/natives/package.json > "$RUNNER_TEMP/natives.json"
+          mv "$RUNNER_TEMP/natives.json" packages/natives/package.json
+          shopt -s nullglob
+          for addon in packages/natives/native/pi_natives.*.node; do
+            if ! bun scripts/stamp-native-version.ts "$addon" --version "$VERSION"; then
+              if [[ "$ID" == darwin-* ]]; then
+                bun scripts/stamp-native-version.ts "$addon" --version "$VERSION" --no-sign
+                bash scripts/ci-macos-sign.sh "$addon"
+              else
+                exit 1
+              fi
+            fi
+          done
+          bun packages/ompweb-runner/scripts/build-binary.ts "$ID"
+          if [[ "$ID" == darwin-* ]]; then
+            bash scripts/ci-macos-sign.sh "packages/ompweb-runner/release/$FILE"
+          fi
+      - name: Verify linux-x64 runner and record protocol info
+        if: matrix.id == 'linux-x64'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="packages/ompweb-runner/release/ompweb-omp-linux-x64"
+          rt="$(mktemp -d)"
+          info="$(HOME="$rt/home" XDG_DATA_HOME="$rt/xdg" "$bin" --runner-info)"
+          printf '%s\n' "$info" | tee packages/ompweb-runner/release/ompweb-omp.json
+          jq -e --arg v "$VERSION" '.omp == $v and (.protocol | type == "number")' packages/ompweb-runner/release/ompweb-omp.json >/dev/null
+          ver_out="$(HOME="$rt/home" XDG_DATA_HOME="$rt/xdg" "$bin" --version)"
+          echo "--version: $ver_out"
+          HOME="$rt/home" XDG_DATA_HOME="$rt/xdg" "$bin" --smoke-test
+      - name: Stage upload artifacts
+        shell: bash
+        env:
+          ID: ${{ matrix.id }}
+          FILE: ${{ matrix.file }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "packages/ompweb-runner/release/$FILE" "$RUNNER_TEMP/upload/"
+          if [[ "$ID" == "linux-x64" ]]; then
+            cp packages/ompweb-runner/release/ompweb-omp.json "$RUNNER_TEMP/upload/"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-${{ matrix.id }}
+          path: ${{ runner.temp }}/upload/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [version, test, build]
+    if: ${{ success() && (github.ref == 'refs/heads/runner' || github.event_name == 'workflow_call') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runner-*
+          merge-multiple: true
+          path: out
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.version.outputs.sha }}
+          BASE_VER: ${{ needs.version.outputs.base_ver }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          jq -e --arg v "$VERSION" '.omp == $v and (.protocol | type == "number")' out/ompweb-omp.json >/dev/null
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+          runners=(
+            ompweb-omp-linux-x64
+            ompweb-omp-linux-arm64
+            ompweb-omp-darwin-x64
+            ompweb-omp-darwin-arm64
+            ompweb-omp-windows-x64.exe
+          )
+          (cd out && sha256sum -- "${runners[@]}" > ompweb-omp.sha256)
+          (cd out && sha256sum -- * > SHA256SUMS.txt)
+          {
+            gh release view "v${BASE_VER}" -R can1357/oh-my-pi --json body --jq .body 2>/dev/null || true
+            printf '\nBuilt from `runner` commit `%s` (upstream `can1357/oh-my-pi` `v%s`).\n' "$SHA" "$BASE_VER"
+          } > notes.md
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes-file notes.md --latest out/*
+          echo "Published ${TAG}" >> "$GITHUB_STEP_SUMMARY"

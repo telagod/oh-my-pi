@@ -1,0 +1,146 @@
+name: upstream sync
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag vX.Y.Z (default latest)
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      updated: ${{ steps.result.outputs.updated }}
+      sha: ${{ steps.result.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: runner
+          fetch-depth: 0
+      - id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG_INPUT:-}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release view -R can1357/oh-my-pi --json tagName --jq .tagName)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: $tag" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            title="Upstream sync failed for $tag"
+            existing="$(gh issue list -R "$GITHUB_REPOSITORY" --label sync-failed --state open --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+            if [ -n "$existing" ]; then
+              echo "Open issue #$existing already tracks $tag failure; skipping scheduled retry."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        if: steps.resolve.outputs.skip == 'false'
+        with:
+          bun-version: latest
+      - id: merge
+        if: steps.resolve.outputs.skip == 'false'
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          out="$(TAG="$TAG" FAILURE="$RUNNER_TEMP/failure.json" .github/scripts/sync-upstream.sh)" || rc=$?
+          rc="${rc:-0}"
+          printf '%s\n' "$out"
+          status="$(sed -n 's/^status=//p' <<< "$out")"
+          sha="$(sed -n 's/^sha=//p' <<< "$out")"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Reconcile lockfile and verify build/tests
+        id: verify
+        if: steps.merge.outputs.status == 'merged'
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "omp-runner-sync"
+          git config user.email "omp-runner-sync@users.noreply.github.com"
+          bun install
+          if ! git diff --quiet -- bun.lock; then
+            git add bun.lock
+            git commit --amend --no-edit
+          fi
+          .github/scripts/fetch-npm-natives.sh linux-x64 "${TAG#v}"
+          bun --cwd=packages/ompweb-runner run check:types
+          bun --cwd=packages/coding-agent run check:types
+          tmp_agent="$(mktemp -d)"
+          PI_CODING_AGENT_DIR="$tmp_agent" bun test packages/ompweb-runner/test packages/coding-agent/test/main-session-host.test.ts
+          git push origin HEAD:refs/heads/runner
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: result
+        if: steps.resolve.outputs.skip == 'false' && (steps.merge.outputs.status == 'current' || steps.merge.outputs.status == 'waiting_npm' || steps.verify.outcome == 'success')
+        shell: bash
+        run: |
+          if [ "${{ steps.merge.outputs.status }}" = "merged" ]; then
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ steps.verify.outputs.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ steps.merge.outputs.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report sync failure issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync failed for $TAG"
+          {
+            echo "Automated upstream sync for \`$TAG\` failed."
+            echo
+            echo "Run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            if [ -f "$RUNNER_TEMP/failure.json" ]; then
+              echo
+              echo '```json'
+              cat "$RUNNER_TEMP/failure.json"
+              echo '```'
+            fi
+          } > "$RUNNER_TEMP/issue.md"
+          gh label create sync-failed -R "$GITHUB_REPOSITORY" --color B60205 --description "Upstream runner sync failure" --force >/dev/null
+          existing="$(gh issue list -R "$GITHUB_REPOSITORY" --label sync-failed --state open --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --label sync-failed --body-file "$RUNNER_TEMP/issue.md"
+          fi
+
+  release:
+    needs: [sync]
+    if: ${{ needs.sync.outputs.updated == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/runner-release.yml
+    with:
+      sha: ${{ needs.sync.outputs.sha }}
